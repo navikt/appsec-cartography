@@ -3,24 +3,19 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
-    '.github/workflows/build-deploy-arcadedb.yaml':
-        - 'actions/checkout@v7.0.1'
-        - 'docker/login-action@v4.8.0'
-        - 'nais/docker-build-push@v0'
-        - 'nais/setup@v1.0.3'
     '.github/workflows/build-deploy-cartography.yaml': []
     '.github/workflows/build-deploy-neo4j.yaml':
         - 'actions/checkout@v7.0.1'
         - 'docker/login-action@v4.8.0'
         - 'nais/docker-build-push@v0'
         - 'nais/setup@v1.0.3'
-    '.github/workflows/deploy-arcadedb-pvc.yaml':
-        - 'actions/checkout@v7.0.1'
-        - 'nais/setup@v1.0.3'
     '.github/workflows/deploy-cartography.yaml':
         - 'actions/checkout@v7.0.1'
         - 'nais/setup@v1.0.3'
     '.github/workflows/deploy-neo4j-pvc.yaml':
+        - 'actions/checkout@v7.0.1'
+        - 'nais/setup@v1.0.3'
+    '.github/workflows/deploy-pvc-alerts.yaml':
         - 'actions/checkout@v7.0.1'
         - 'nais/setup@v1.0.3'
     '.github/workflows/release-cartography-source.yaml':
