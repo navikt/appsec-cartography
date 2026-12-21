@@ -611,7 +611,7 @@ def test_actions_sync_skips_warm_and_archived_workflows_but_refreshes_settings(
     monkeypatch.setattr(
         upstream_actions, "get_repo_environments", settings("environments", [{"id": 5, "name": "prod"}])
     )
-    monkeypatch.setattr(upstream_actions, "get_repo_secrets", settings("repo_secrets", [{"name": "S"}]))
+    monkeypatch.setattr(local_actions, "_get_repo_secrets", settings("repo_secrets", [{"name": "S"}]))
     monkeypatch.setattr(upstream_actions, "get_repo_variables", settings("repo_variables", [{"name": "V"}]))
     monkeypatch.setattr(upstream_actions, "get_env_secrets", settings("env_secrets", [{"name": "ES"}]))
     monkeypatch.setattr(upstream_actions, "get_env_variables", settings("env_variables", [{"name": "EV"}]))
@@ -692,13 +692,13 @@ def test_commit_sync_filters_stale_repositories_before_upstream_batch(monkeypatc
     monkeypatch.setattr(
         upstream_commits,
         "process_repo_commits_batch",
-        lambda *args, **kwargs: calls.append((args[4], kwargs)),
+        lambda *args, **kwargs: calls.append((args[4], kwargs)) or True,
     )
     writes = []
     monkeypatch.setattr(
         upstream_commits,
         "cleanup_github_commit_relationships",
-        lambda *args: calls.append("cleanup"),
+        lambda *args: calls.append(("cleanup", args[1])),
     )
     monkeypatch.setattr(
         local_commits,
@@ -723,9 +723,28 @@ def test_commit_sync_filters_stale_repositories_before_upstream_batch(monkeypatc
 
     assert calls[0][0] == ["recent", "unknown"]
     assert calls[0][1]["batch_size"] == 10
-    assert calls[-1] == "cleanup"
+    assert calls[0][1]["org_url"] == "https://github.com/example"
+    assert calls[-1] == ("cleanup", "https://github.com/example")
     assert "preserve" in calls[1:-1]
     assert writes[0]["repo_urls"] == ["https://github.com/example/old"]
+
+
+def test_commit_sync_skips_cleanup_when_a_repository_fetch_failed(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        upstream_commits, "process_repo_commits_batch", lambda *args, **kwargs: False
+    )
+    monkeypatch.setattr(
+        upstream_commits,
+        "cleanup_github_commit_relationships",
+        lambda *args: calls.append("cleanup"),
+    )
+
+    local_commits.sync_github_commits(
+        None, "token", "https://api.github.com/graphql", "example", ["repo"], 25
+    )
+
+    assert calls == []
 
 
 def test_commit_sync_preserves_skipped_edges_but_cleans_refreshed_repos(
@@ -752,13 +771,13 @@ def test_commit_sync_preserves_skipped_edges_but_cleans_refreshed_repos(
         org_url=org_url,
     ).consume()
     monkeypatch.setattr(
-        upstream_commits, "process_repo_commits_batch", lambda *args, **kwargs: None
+        upstream_commits, "process_repo_commits_batch", lambda *args, **kwargs: True
     )
 
     local_commits.sync_github_commits(
         neo4j_session,
         "token",
-        "api",
+        "https://api.github.com/graphql",
         "example",
         ["old", "active"],
         99,
@@ -777,7 +796,7 @@ def test_commit_sync_preserves_skipped_edges_but_cleans_refreshed_repos(
     local_commits.sync_github_commits(
         neo4j_session,
         "token",
-        "api",
+        "https://api.github.com/graphql",
         "example",
         ["old", "archived", "disabled", "active"],
         100,
@@ -1035,7 +1054,9 @@ def test_repos_sync_migrates_and_preloads_manifests_before_upstream_load(monkeyp
     assert result.raw_repos == [repo]
 
 
-def _run_single_repo_actions_sync(monkeypatch, repo, *, workflows=None, secrets=()):
+def _run_single_repo_actions_sync(
+    monkeypatch, repo, *, workflows=None, secrets=(), preserved=None
+):
     session = _RecordingSession(repos=[repo])
     loads = []
     listed = []
@@ -1058,14 +1079,15 @@ def _run_single_repo_actions_sync(monkeypatch, repo, *, workflows=None, secrets=
     ):
         monkeypatch.setattr(upstream_actions, name, lambda *args: [])
     monkeypatch.setattr(
-        upstream_actions, "get_repo_secrets", lambda *args: [{"name": s} for s in secrets]
+        local_actions,
+        "_get_repo_secrets",
+        lambda *args: None if secrets is None else [{"name": s} for s in secrets],
     )
     monkeypatch.setattr(
         upstream_actions,
         "transform_repo_secrets",
-        lambda rows, org, name: [
-            {"id": f"https://github.com/{org}/{name}/actions/secrets/{row['name']}"}
-            for row in rows
+        lambda rows, org_url, name: [
+            {"id": f"{org_url}/{name}/actions/secrets/{row['name']}"} for row in rows
         ],
     )
     for name in ("load_repo_secrets", "load_workflows"):
@@ -1074,6 +1096,13 @@ def _run_single_repo_actions_sync(monkeypatch, repo, *, workflows=None, secrets=
         )
     monkeypatch.setattr(local_actions, "run_write_query", lambda *args, **kwargs: None)
     monkeypatch.setattr(local_actions, "run_analysis_job", lambda *args: None)
+    monkeypatch.setattr(
+        local_actions,
+        "touch_skipped_repo_resources",
+        lambda session, urls, schema, *args: (
+            preserved.append((schema.label, urls)) if preserved is not None else None
+        ),
+    )
     monkeypatch.setattr(upstream_actions, "cleanup_org_level", lambda *args: None)
 
     result = local_actions.sync(
@@ -1134,6 +1163,62 @@ def test_unavailable_workflow_listing_is_preserved_and_reported(monkeypatch):
     assert listed == ["project"]
     assert "load_workflows" not in loads
     assert result.incomplete_repo_urls == ["https://github.com/example/project"]
+
+
+@pytest.mark.parametrize(
+    ("secrets", "preserved_urls"),
+    [(["TOKEN"], set()), (None, {"https://github.com/example/project"})],
+)
+def test_unavailable_secret_listing_preserves_only_that_repos_secrets(
+    monkeypatch, secrets, preserved_urls
+):
+    preserved = []
+
+    _, _, loads = _run_single_repo_actions_sync(
+        monkeypatch, _warm_repo(), secrets=secrets, preserved=preserved
+    )
+
+    assert preserved == [("GitHubActionsSecret", preserved_urls)]
+    assert ("load_repo_secrets" in loads) is (secrets is not None)
+
+
+def _http_error(status):
+    response = requests.Response()
+    response.status_code = status
+    return requests.exceptions.HTTPError(f"{status}", response=response)
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_repo_secret_listing_reports_unavailable_instead_of_empty(
+    monkeypatch, status
+):
+    calls = []
+
+    def fetch(*args, **kwargs):
+        calls.append(kwargs)
+        raise _http_error(status)
+
+    monkeypatch.setattr(upstream_actions, "fetch_all_rest_api_pages", fetch)
+
+    assert (
+        local_actions._get_repo_secrets(
+            "token", "https://api.github.com", "example", "project"
+        )
+        is None
+    )
+    assert calls == [{"raise_on_status": (403, 404)}]
+
+
+def test_repo_secret_listing_reraises_other_failures(monkeypatch):
+    def fetch(*args, **kwargs):
+        raise _http_error(502)
+
+    monkeypatch.setattr(upstream_actions, "fetch_all_rest_api_pages", fetch)
+
+    with pytest.raises(requests.exceptions.HTTPError):
+        local_actions._get_repo_secrets(
+            "token", "https://api.github.com", "example", "project"
+        )
 
 
 def test_cleanup_repo_manifests_removes_only_stale_manifests_of_given_repos(
