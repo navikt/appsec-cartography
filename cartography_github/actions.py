@@ -13,6 +13,7 @@ import requests
 
 import cartography.intel.github.actions as upstream
 from cartography.client.core.tx import read_list_of_dicts_tx, run_write_query
+from cartography.intel.github.util import github_org_url
 from cartography.util import run_analysis_job, timeit
 
 logger = logging.getLogger(__name__)
@@ -25,6 +26,7 @@ class _RepoActionsData:
     pushedat: str | None = None
     workflows_skipped: bool = False
     workflows_unavailable: bool = False
+    secrets_unavailable: bool = False
     enriched_workflows: list[dict[str, Any]] = field(default_factory=list)
     repo_actions: list[dict[str, Any]] = field(default_factory=list)
     environments: list[dict[str, Any]] = field(default_factory=list)
@@ -43,9 +45,8 @@ class ActionsSyncResult:
 
 def _get_repos_from_graph(
     neo4j_session: neo4j.Session,
-    organization: str,
+    org_url: str,
 ) -> list[dict[str, Any]]:
-    org_url = f"https://github.com/{organization}"
     return neo4j_session.execute_read(
         read_list_of_dicts_tx,
         """
@@ -96,9 +97,33 @@ def _get_repo_workflows(
     )
 
 
+def _get_repo_secrets(
+    token: str,
+    api_url: str,
+    organization: str,
+    repo_name: str,
+) -> list[dict[str, Any]] | None:
+    """List repo secrets, returning None on 403 so cleanup cannot treat it as empty."""
+    base_url = upstream._get_rest_api_base_url(api_url)
+    endpoint = f"/repos/{organization}/{repo_name}/actions/secrets"
+    try:
+        return upstream.fetch_all_rest_api_pages(
+            token, base_url, endpoint, "secrets", raise_on_status=(403,)
+        )
+    except requests.exceptions.HTTPError:
+        logger.warning(
+            "Secret listing unavailable for %s/%s; preserving existing secrets.",
+            organization,
+            repo_name,
+            exc_info=True,
+        )
+        return None
+
+
 def _fetch_actions_for_repo(
     repo: dict[str, Any],
     organization: str,
+    org_url: str,
     token: str,
     api_url: str,
     *,
@@ -118,17 +143,19 @@ def _fetch_actions_for_repo(
     ) or []
     if environments:
         data.environments = upstream.transform_environments(
-            environments, organization, repo["name"]
+            environments, org_url, repo["name"]
         )
-    secrets = upstream.get_repo_secrets(token, api_url, organization, repo["name"])
-    if secrets:
+    secrets = _get_repo_secrets(token, api_url, organization, repo["name"])
+    if secrets is None:
+        data.secrets_unavailable = True
+    elif secrets:
         data.repo_secrets = upstream.transform_repo_secrets(
-            secrets, organization, repo["name"]
+            secrets, org_url, repo["name"]
         )
     variables = upstream.get_repo_variables(token, api_url, organization, repo["name"])
     if variables:
         data.repo_variables = upstream.transform_repo_variables(
-            variables, organization, repo["name"]
+            variables, org_url, repo["name"]
         )
     for env in environments:
         name, env_id = env["name"], env["id"]
@@ -138,7 +165,7 @@ def _fetch_actions_for_repo(
         if env_secrets:
             data.env_secrets.extend(
                 upstream.transform_env_secrets(
-                    env_secrets, organization, repo["name"], name, env_id
+                    env_secrets, org_url, repo["name"], name, env_id
                 )
             )
         env_variables = upstream.get_env_variables(
@@ -147,7 +174,7 @@ def _fetch_actions_for_repo(
         if env_variables:
             data.env_variables.extend(
                 upstream.transform_env_variables(
-                    env_variables, organization, repo["name"], name, env_id
+                    env_variables, org_url, repo["name"], name, env_id
                 )
             )
 
@@ -178,7 +205,7 @@ def _fetch_actions_for_repo(
             data.workflows_unavailable = True
             workflows = []
         for workflow in upstream.transform_workflows(
-            workflows or [], organization, repo["name"]
+            workflows or [], org_url, repo["name"]
         ):
             content = None
             path = workflow.get("path")
@@ -188,7 +215,7 @@ def _fetch_actions_for_repo(
                 )
             parsed = upstream.parse_workflow_yaml(content) if content else None
             enriched = upstream.enrich_workflow_with_parsed_content(
-                workflow, parsed, organization, repo["name"]
+                workflow, parsed, org_url, repo["name"]
             )
             data.enriched_workflows.append(enriched)
             if parsed and workflow.get("id") is not None:
@@ -322,7 +349,7 @@ def sync(
     """Sync Actions data; API work is parallel and all Neo4j writes are serial."""
     if parallel_workers < 1:
         raise ValueError("parallel_workers must be at least 1")
-    org_url = f"https://github.com/{organization}"
+    org_url = github_org_url(github_url, organization)
     update_tag = common_job_parameters["UPDATE_TAG"]
 
     org_secrets = upstream.get_org_secrets(
@@ -330,7 +357,7 @@ def sync(
     )
     if org_secrets:
         transformed_org_secrets = upstream.transform_org_secrets(
-            org_secrets, organization
+            org_secrets, org_url
         )
         if skip_unchanged_repos and _get_new_secret_ids(
             neo4j_session,
@@ -353,12 +380,12 @@ def sync(
     if org_variables:
         upstream.load_org_variables(
             neo4j_session,
-            upstream.transform_org_variables(org_variables, organization),
+            upstream.transform_org_variables(org_variables, org_url),
             update_tag,
             org_url,
         )
 
-    repos = _get_repos_from_graph(neo4j_session, organization)
+    repos = _get_repos_from_graph(neo4j_session, org_url)
     archived_urls = [
         repo["url"]
         for repo in repos
@@ -370,6 +397,7 @@ def sync(
     counter_lock = threading.Lock()
     skipped_urls: list[str] = []
     incomplete_urls: list[str] = []
+    secrets_complete = True
     workflows: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=parallel_workers) as executor:
         futures = {
@@ -377,6 +405,7 @@ def sync(
                 _fetch_actions_for_repo,
                 repo,
                 organization,
+                org_url,
                 github_api_key,
                 github_url,
                 skip_unchanged_repos=skip_unchanged_repos,
@@ -393,6 +422,8 @@ def sync(
             if data.workflows_unavailable:
                 skipped_urls.append(data.repo_url)
                 incomplete_urls.append(data.repo_url)
+            if data.secrets_unavailable:
+                secrets_complete = False
             # Secrets must exist before workflows so REFERENCES_SECRET edges match.
             if data.environments:
                 upstream.load_environments(
@@ -435,5 +466,5 @@ def sync(
         neo4j_session,
         cleanup_params,
     )
-    upstream.cleanup_org_level(neo4j_session, cleanup_params)
+    upstream.cleanup_org_level(neo4j_session, cleanup_params, secrets_complete)
     return ActionsSyncResult(workflows=workflows, incomplete_repo_urls=incomplete_urls)

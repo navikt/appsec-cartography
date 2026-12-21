@@ -146,6 +146,7 @@ def test_dependabot_ingests_new_and_changed_alerts_on_inactive_repos(
         {
             "html_url": f"{archived_url}/security/dependabot/1",
             "repository": {"html_url": archived_url},
+            "security_advisory": {"ghsa_id": "GHSA-arch"},
         },
         {
             "html_url": "https://github.com/example/disabled/security/dependabot/1",
@@ -163,7 +164,24 @@ def test_dependabot_ingests_new_and_changed_alerts_on_inactive_repos(
         lambda session, rows, *args: loaded.extend(rows),
     )
     monkeypatch.setattr(
+        upstream_dependabot,
+        "load_advisories",
+        lambda session, rows, *args: events.append(
+            ("advisories", [row["id"] for row in rows])
+        ),
+    )
+    monkeypatch.setattr(
         upstream_dependabot, "cleanup", lambda *args: events.append("cleanup")
+    )
+    monkeypatch.setattr(
+        upstream_dependabot,
+        "migrate_legacy_cve_labels",
+        lambda *args: events.append("migrate"),
+    )
+    monkeypatch.setattr(
+        dependabot_alerts,
+        "_touch_preserved_advisories",
+        lambda session, urls, *args: events.append(("preserve_advisories", urls)),
     )
     monkeypatch.setattr(
         dependabot_alerts,
@@ -185,9 +203,14 @@ def test_dependabot_ingests_new_and_changed_alerts_on_inactive_repos(
     fetch.assert_called_once()
     assert [row["state"] for row in loaded[:2]] == ["open", "fixed"]
     assert len(loaded) == (2 if incremental else 4)
-    assert events[-1] == "cleanup"
+    assert events[0] == (
+        "advisories",
+        ["GHSA|https://github.com/example|GHSA-arch"],
+    )
+    assert events[-2:] == ["cleanup", "migrate"]
     if incremental:
-        assert ("preserve", excluded) in events[:-1]
+        assert ("preserve", excluded) in events[:-2]
+        assert ("preserve_advisories", excluded) in events[:-2]
 
 
 @pytest.mark.parametrize("exclude", [True, False])
@@ -393,3 +416,36 @@ def test_archived_codeowners_and_manifest_matches_survive_real_stage_cleanup(
     assert record is not None
     assert set(record.values()) == {99}
     fetch.assert_not_called()
+
+
+def test_preserved_alert_advisories_survive_cleanup(neo4j_session):
+    from cartography_github.dependabot_alerts import _touch_preserved_advisories
+
+    org_url = "https://github.com/example"
+    archived_url = f"{org_url}/archived"
+    neo4j_session.run(
+        """
+        CREATE (org:GitHubOrganization {id: $org_url})
+        CREATE (archived:GitHubRepository {id: $archived_url})
+        CREATE (active:GitHubRepository {id: $org_url + '/active'})
+        CREATE (org)-[:RESOURCE {lastupdated: 1}]->(kept:GitHubSecurityAdvisory {id: 'kept', lastupdated: 1})
+        CREATE (org)-[:RESOURCE {lastupdated: 1}]->(other:GitHubSecurityAdvisory {id: 'other', lastupdated: 1})
+        CREATE (archived)<-[:FOUND_IN]-(:GitHubDependabotAlert)-[:HAS_VULNERABILITY]->(kept)
+        CREATE (active)<-[:FOUND_IN]-(:GitHubDependabotAlert)-[:HAS_VULNERABILITY]->(other)
+        """,
+        org_url=org_url,
+        archived_url=archived_url,
+    ).consume()
+
+    _touch_preserved_advisories(neo4j_session, {archived_url}, 99, org_url)
+
+    rows = neo4j_session.run(
+        """
+        MATCH (:GitHubOrganization)-[rel:RESOURCE]->(advisory:GitHubSecurityAdvisory)
+        RETURN advisory.id AS id, advisory.lastupdated AS node, rel.lastupdated AS rel
+        """
+    ).data()
+    assert {row["id"]: (row["node"], row["rel"]) for row in rows} == {
+        "kept": (99, 99),
+        "other": (1, 1),
+    }

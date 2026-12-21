@@ -10,6 +10,7 @@ import neo4j
 
 import cartography.intel.github.commits as upstream
 from cartography.client.core.tx import read_list_of_dicts_tx, run_write_query
+from cartography.intel.github.util import github_org_url
 from cartography.util import timeit
 
 logger = logging.getLogger(__name__)
@@ -17,14 +18,12 @@ logger = logging.getLogger(__name__)
 
 def _get_repo_pushedat_map(
     neo4j_session: neo4j.Session,
-    organization: str,
+    org_url: str,
     repo_names: list[str],
 ) -> dict[str, Any]:
     if not repo_names:
         return {}
-    repo_urls = {
-        name: f"https://github.com/{organization}/{name}" for name in repo_names
-    }
+    repo_urls = {name: f"{org_url}/{name}" for name in repo_names}
     rows = neo4j_session.execute_read(
         read_list_of_dicts_tx,
         """
@@ -81,11 +80,12 @@ def sync_github_commits(
     skip_stale_repos: bool = False,
 ) -> None:
     """Fetch commits only for recently pushed repos, then run upstream cleanup."""
+    org_url = github_org_url(api_url, organization)
     skipped_urls: list[str] = []
     if skip_stale_repos:
         lookback_date = datetime.now(timezone.utc) - timedelta(days=lookback_days)
         pushedat_by_repo = _get_repo_pushedat_map(
-            neo4j_session, organization, repo_names
+            neo4j_session, org_url, repo_names
         )
         eligible = _filter_stale_repo_names(
             repo_names, pushedat_by_repo, lookback_date
@@ -100,13 +100,13 @@ def sync_github_commits(
         )
         eligible_names = set(eligible)
         skipped_urls = [
-            f"https://github.com/{organization}/{name}"
+            f"{org_url}/{name}"
             for name in repo_names
             if name not in eligible_names
         ]
         repo_names = eligible
 
-    upstream.process_repo_commits_batch(
+    complete = upstream.process_repo_commits_batch(
         neo4j_session,
         token,
         api_url,
@@ -115,6 +115,7 @@ def sync_github_commits(
         update_tag,
         lookback_days=lookback_days,
         batch_size=10,
+        org_url=org_url,
     )
     if skip_stale_repos:
         run_write_query(
@@ -127,9 +128,14 @@ def sync_github_commits(
             SET rel.lastupdated = $update_tag
             """,
             repo_urls=skipped_urls,
-            org_url=f"https://github.com/{organization}",
+            org_url=org_url,
             update_tag=update_tag,
         )
-    upstream.cleanup_github_commit_relationships(
-        neo4j_session, organization, update_tag
-    )
+    if not complete:
+        logger.warning(
+            "Skipping commit relationship cleanup for org %s because some "
+            "repositories' commits could not be fetched.",
+            organization,
+        )
+        return
+    upstream.cleanup_github_commit_relationships(neo4j_session, org_url, update_tag)
