@@ -777,7 +777,7 @@ def test_commit_sync_preserves_skipped_edges_but_cleans_refreshed_repos(
     local_commits.sync_github_commits(
         neo4j_session,
         "token",
-        "api",
+        "https://api.github.com/graphql",
         "example",
         ["old", "active"],
         99,
@@ -796,7 +796,7 @@ def test_commit_sync_preserves_skipped_edges_but_cleans_refreshed_repos(
     local_commits.sync_github_commits(
         neo4j_session,
         "token",
-        "api",
+        "https://api.github.com/graphql",
         "example",
         ["old", "archived", "disabled", "active"],
         100,
@@ -1055,7 +1055,7 @@ def test_repos_sync_migrates_and_preloads_manifests_before_upstream_load(monkeyp
 
 
 def _run_single_repo_actions_sync(
-    monkeypatch, repo, *, workflows=None, secrets=(), cleanups=None
+    monkeypatch, repo, *, workflows=None, secrets=(), preserved=None
 ):
     session = _RecordingSession(repos=[repo])
     loads = []
@@ -1097,10 +1097,13 @@ def _run_single_repo_actions_sync(
     monkeypatch.setattr(local_actions, "run_write_query", lambda *args, **kwargs: None)
     monkeypatch.setattr(local_actions, "run_analysis_job", lambda *args: None)
     monkeypatch.setattr(
-        upstream_actions,
-        "cleanup_org_level",
-        lambda *args: cleanups.append(args[2]) if cleanups is not None else None,
+        local_actions,
+        "touch_skipped_repo_resources",
+        lambda session, urls, schema, *args: (
+            preserved.append((schema.label, urls)) if preserved is not None else None
+        ),
     )
+    monkeypatch.setattr(upstream_actions, "cleanup_org_level", lambda *args: None)
 
     result = local_actions.sync(
         session,
@@ -1163,29 +1166,37 @@ def test_unavailable_workflow_listing_is_preserved_and_reported(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("secrets", "secrets_complete"), [(["TOKEN"], True), (None, False)]
+    ("secrets", "preserved_urls"),
+    [(["TOKEN"], set()), (None, {"https://github.com/example/project"})],
 )
-def test_unavailable_secret_listing_skips_secret_cleanup(
-    monkeypatch, secrets, secrets_complete
+def test_unavailable_secret_listing_preserves_only_that_repos_secrets(
+    monkeypatch, secrets, preserved_urls
 ):
-    cleanups = []
+    preserved = []
 
     _, _, loads = _run_single_repo_actions_sync(
-        monkeypatch, _warm_repo(), secrets=secrets, cleanups=cleanups
+        monkeypatch, _warm_repo(), secrets=secrets, preserved=preserved
     )
 
-    assert cleanups == [secrets_complete]
-    assert ("load_repo_secrets" in loads) is secrets_complete
+    assert preserved == [("GitHubActionsSecret", preserved_urls)]
+    assert ("load_repo_secrets" in loads) is (secrets is not None)
 
 
-def test_repo_secret_listing_raises_on_forbidden_instead_of_returning_empty(
-    monkeypatch,
+def _http_error(status):
+    response = requests.Response()
+    response.status_code = status
+    return requests.exceptions.HTTPError(f"{status}", response=response)
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_repo_secret_listing_reports_unavailable_instead_of_empty(
+    monkeypatch, status
 ):
     calls = []
 
     def fetch(*args, **kwargs):
         calls.append(kwargs)
-        raise requests.exceptions.HTTPError("403 Forbidden")
+        raise _http_error(status)
 
     monkeypatch.setattr(upstream_actions, "fetch_all_rest_api_pages", fetch)
 
@@ -1195,7 +1206,19 @@ def test_repo_secret_listing_raises_on_forbidden_instead_of_returning_empty(
         )
         is None
     )
-    assert calls == [{"raise_on_status": (403,)}]
+    assert calls == [{"raise_on_status": (403, 404)}]
+
+
+def test_repo_secret_listing_reraises_other_failures(monkeypatch):
+    def fetch(*args, **kwargs):
+        raise _http_error(502)
+
+    monkeypatch.setattr(upstream_actions, "fetch_all_rest_api_pages", fetch)
+
+    with pytest.raises(requests.exceptions.HTTPError):
+        local_actions._get_repo_secrets(
+            "token", "https://api.github.com", "example", "project"
+        )
 
 
 def test_cleanup_repo_manifests_removes_only_stale_manifests_of_given_repos(

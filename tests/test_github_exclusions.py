@@ -180,6 +180,13 @@ def test_dependabot_ingests_new_and_changed_alerts_on_inactive_repos(
     )
     monkeypatch.setattr(
         dependabot_alerts,
+        "_link_preserved_alerts_to_advisories",
+        lambda session, urls, loaded_ids, *args: events.append(
+            ("link_advisories", urls, loaded_ids)
+        ),
+    )
+    monkeypatch.setattr(
+        dependabot_alerts,
         "_touch_preserved_advisories",
         lambda session, urls, *args: events.append(("preserve_advisories", urls)),
     )
@@ -211,6 +218,11 @@ def test_dependabot_ingests_new_and_changed_alerts_on_inactive_repos(
     if incremental:
         assert ("preserve", excluded) in events[:-2]
         assert ("preserve_advisories", excluded) in events[:-2]
+        assert (
+            "link_advisories",
+            excluded,
+            {"GHSA|https://github.com/example|GHSA-arch"},
+        ) in events[:-2]
 
 
 @pytest.mark.parametrize("exclude", [True, False])
@@ -449,3 +461,50 @@ def test_preserved_alert_advisories_survive_cleanup(neo4j_session):
         "kept": (99, 99),
         "other": (1, 1),
     }
+
+
+def test_preserved_alerts_are_linked_to_loaded_or_rebuilt_advisories(neo4j_session):
+    from cartography_github.dependabot_alerts import (
+        _link_preserved_alerts_to_advisories,
+    )
+
+    org_url = "https://github.com/example"
+    archived_url = f"{org_url}/archived"
+    loaded_id = f"GHSA|{org_url}|GHSA-loaded"
+    neo4j_session.run(
+        """
+        CREATE (org:GitHubOrganization {id: $org_url})
+        CREATE (repo:GitHubRepository {id: $archived_url})
+        CREATE (org)-[:RESOURCE]->(:GitHubSecurityAdvisory {id: $loaded_id, lastupdated: 99})
+        CREATE (repo)<-[:FOUND_IN]-(:GitHubDependabotAlert {
+            id: 'loaded-alert', advisory_ghsa_id: 'GHSA-loaded'
+        })
+        CREATE (repo)<-[:FOUND_IN]-(:GitHubDependabotAlert {
+            id: 'rebuilt-alert', advisory_ghsa_id: 'GHSA-gone', cve_id: 'CVE-1',
+            has_cve: 'true', severity: 'high'
+        })
+        """,
+        org_url=org_url,
+        archived_url=archived_url,
+        loaded_id=loaded_id,
+    ).consume()
+
+    _link_preserved_alerts_to_advisories(
+        neo4j_session, {archived_url}, {loaded_id}, 99, org_url
+    )
+
+    rows = neo4j_session.run(
+        """
+        MATCH (alert:GitHubDependabotAlert)-[rel:HAS_VULNERABILITY]->(advisory)
+        MATCH (:GitHubOrganization {id: $org_url})-[:RESOURCE]->(advisory)
+        RETURN alert.id AS alert, advisory.id AS advisory, rel.lastupdated AS tag,
+               advisory:CVE AS is_cve, advisory.severity AS severity
+        """,
+        org_url=org_url,
+    ).data()
+    assert sorted(rows, key=lambda row: row["alert"]) == [
+        {"alert": "loaded-alert", "advisory": loaded_id, "tag": 99,
+         "is_cve": False, "severity": None},
+        {"alert": "rebuilt-alert", "advisory": f"GHSA|{org_url}|GHSA-gone",
+         "tag": 99, "is_cve": True, "severity": "high"},
+    ]

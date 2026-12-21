@@ -14,9 +14,13 @@ import requests
 import cartography.intel.github.actions as upstream
 from cartography.client.core.tx import read_list_of_dicts_tx, run_write_query
 from cartography.intel.github.util import github_org_url
+from cartography.models.github.actions_secret import GitHubRepoActionsSecretSchema
 from cartography.util import run_analysis_job, timeit
+from cartography_github.incremental import touch_skipped_repo_resources
 
 logger = logging.getLogger(__name__)
+
+_SECRETS_UNAVAILABLE_STATUSES = (403, 404)
 
 
 @dataclass
@@ -103,14 +107,21 @@ def _get_repo_secrets(
     organization: str,
     repo_name: str,
 ) -> list[dict[str, Any]] | None:
-    """List repo secrets, returning None on 403 so cleanup cannot treat it as empty."""
+    """List repo secrets, returning None when unavailable so cleanup cannot treat it as empty."""
     base_url = upstream._get_rest_api_base_url(api_url)
     endpoint = f"/repos/{organization}/{repo_name}/actions/secrets"
     try:
         return upstream.fetch_all_rest_api_pages(
-            token, base_url, endpoint, "secrets", raise_on_status=(403,)
+            token,
+            base_url,
+            endpoint,
+            "secrets",
+            raise_on_status=_SECRETS_UNAVAILABLE_STATUSES,
         )
-    except requests.exceptions.HTTPError:
+    except requests.exceptions.HTTPError as err:
+        status = err.response.status_code if err.response is not None else None
+        if status not in _SECRETS_UNAVAILABLE_STATUSES:
+            raise
         logger.warning(
             "Secret listing unavailable for %s/%s; preserving existing secrets.",
             organization,
@@ -397,7 +408,7 @@ def sync(
     counter_lock = threading.Lock()
     skipped_urls: list[str] = []
     incomplete_urls: list[str] = []
-    secrets_complete = True
+    secrets_unavailable_urls: set[str] = set()
     workflows: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=parallel_workers) as executor:
         futures = {
@@ -423,7 +434,7 @@ def sync(
                 skipped_urls.append(data.repo_url)
                 incomplete_urls.append(data.repo_url)
             if data.secrets_unavailable:
-                secrets_complete = False
+                secrets_unavailable_urls.add(data.repo_url)
             # Secrets must exist before workflows so REFERENCES_SECRET edges match.
             if data.environments:
                 upstream.load_environments(
@@ -466,5 +477,13 @@ def sync(
         neo4j_session,
         cleanup_params,
     )
-    upstream.cleanup_org_level(neo4j_session, cleanup_params, secrets_complete)
+    # Runs after the migration so backfilled org edges are retained too.
+    touch_skipped_repo_resources(
+        neo4j_session,
+        secrets_unavailable_urls,
+        GitHubRepoActionsSecretSchema(),
+        update_tag,
+        org_url,
+    )
+    upstream.cleanup_org_level(neo4j_session, cleanup_params)
     return ActionsSyncResult(workflows=workflows, incomplete_repo_urls=incomplete_urls)
